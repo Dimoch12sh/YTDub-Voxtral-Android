@@ -171,7 +171,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleShareIntent(intent: Intent?): Boolean? {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
-            val match = Regex("(https?://[^\s]+)").find(shared)?.value ?: shared
+            val match = Regex("(https?://\\s+)").find(shared)?.value ?: shared
             urlInput.setText(match)
             loadVideoFromInput(match)
             return true
@@ -343,8 +343,8 @@ class MainActivity : AppCompatActivity() {
                 val lang = prefs.getString("lang", "uk") ?: "uk"
                 val result = try {
                     if (apiKey.isBlank()) throw IllegalStateException("No OpenRouter API key")
-                    val prompt = "Translate YouTube subtitle items naturally into language code "$lang". " +
-                        "Return strictly valid JSON with no extra text: {"items":[{"i":<index>,"t":"translation"}]}. " +
+                    val prompt = "Translate YouTube subtitle items naturally into language code \"$lang\". " +
+                        "Return strictly valid JSON with no extra text: {\"items\":[{\"i\":<index>,\"t\":\"translation\"}]}. " +
                         "Items: $itemsJson"
                     val body = JSONObject()
                         .put("model", model)
