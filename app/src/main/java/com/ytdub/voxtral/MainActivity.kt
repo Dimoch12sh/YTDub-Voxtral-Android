@@ -403,7 +403,7 @@ class MainActivity : AppCompatActivity() {
                         val model = prefs.getString("tts_model", "mistralai/voxtral-mini-tts-3-1") ?: "mistralai/voxtral-mini-tts-3-1"
                         val isVoxtral = model.contains("voxtral", true)
                         var voice = prefs.getString("voice", "voice_3150") ?: "voice_3150"
-                        if (isVoxtral && !Regex("^(voice_\d+|(en|gb|fr)_[a-z]+_[a-z]+)$", RegexOption.IGNORE_CASE).matches(voice)) {
+                        if (isVoxtral && !Regex("^(voice_\\d+|(en|gb|fr)_[a-z]+_[a-z]+)$", RegexOption.IGNORE_CASE).matches(voice)) {
                             voice = "voice_3150"
                         }
                         val body = JSONObject()
