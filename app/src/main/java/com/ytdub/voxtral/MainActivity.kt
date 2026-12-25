@@ -171,7 +171,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleShareIntent(intent: Intent?): Boolean? {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
-            val match = Regex("(https?://\\S+)").find(shared)?.value ?: shared
+            val match = Regex("(https?://[^\s]+)").find(shared)?.value ?: shared
             urlInput.setText(match)
             loadVideoFromInput(match)
             return true
@@ -335,6 +335,112 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun fetchCaptions(videoId: String, cbName: String) {
+            ioPool.execute {
+                val result = try {
+                    // 1. Call YouTube InnerTube player endpoint as ANDROID client (fresh tracks, bypasses SPA stale DOM)
+                    val playerBody = JSONObject()
+                        .put("videoId", videoId)
+                        .put(
+                            "context", JSONObject().put(
+                                "client", JSONObject()
+                                    .put("clientName", "ANDROID")
+                                    .put("clientVersion", "19.44.38")
+                                    .put("androidSdkVersion", 34)
+                                    .put("hl", "en")
+                                    .put("gl", "US")
+                            )
+                        )
+                    val pConn = (URL("https://www.youtube.com/youtubei/v1/player").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 15000
+                        readTimeout = 20000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                        setRequestProperty("User-Agent", "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip")
+                    }
+                    pConn.outputStream.use { it.write(playerBody.toString().toByteArray(Charsets.UTF_8)) }
+                    val pCode = pConn.responseCode
+                    val pText = (if (pCode in 200..299) pConn.inputStream else pConn.errorStream).bufferedReader().use { it.readText() }
+                    if (pCode !in 200..299) throw IllegalStateException("Player HTTP $pCode")
+
+                    val tracks = JSONObject(pText)
+                        .optJSONObject("captions")
+                        ?.optJSONObject("playerCaptionsTracklistRenderer")
+                        ?.optJSONArray("captionTracks")
+                        ?: throw IllegalStateException("No captionTracks for $videoId")
+                    if (tracks.length() == 0) throw IllegalStateException("Empty captionTracks")
+
+                    // Prefer non-ASR track, else first track
+                    var chosen = tracks.getJSONObject(0)
+                    for (i in 0 until tracks.length()) {
+                        val tr = tracks.getJSONObject(i)
+                        if (tr.optString("kind") != "asr") { chosen = tr; break }
+                    }
+                    val baseUrl = chosen.getString("baseUrl")
+                    val sep = if (baseUrl.contains("?")) "&" else "?"
+                    val capUrl = baseUrl + sep + "fmt=json3"
+
+                    val cConn = (URL(capUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 15000
+                        readTimeout = 20000
+                        setRequestProperty("User-Agent", "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip")
+                    }
+                    val cCode = cConn.responseCode
+                    if (cCode !in 200..299) throw IllegalStateException("Captions HTTP $cCode")
+                    val cText = cConn.inputStream.bufferedReader().use { it.readText() }
+
+                    val cues = JSONArray()
+                    val trimmed = cText.trim()
+                    if (trimmed.startsWith("{")) {
+                        val events = JSONObject(trimmed).optJSONArray("events") ?: JSONArray()
+                        for (i in 0 until events.length()) {
+                            val ev = events.getJSONObject(i)
+                            val segs = ev.optJSONArray("segs") ?: continue
+                            val sb = StringBuilder()
+                            for (j in 0 until segs.length()) {
+                                sb.append(segs.getJSONObject(j).optString("utf8"))
+                            }
+                            val text = sb.toString().replace(Regex("\\s+"), " ").trim()
+                            if (text.isEmpty()) continue
+                            val start = ev.optLong("tStartMs", 0L) / 1000.0
+                            val dur = (ev.optLong("dDurationMs", 2500L) / 1000.0).coerceAtLeast(0.8)
+                            cues.put(JSONObject().put("start", start).put("end", start + dur).put("orig", text))
+                        }
+                    } else {
+                        // Fallback: parse XML <text start="..." dur="...">...</text>
+                        val rx = Regex("<text start=\"([0-9.]+)\"(?: dur=\"([0-9.]+)\")?[^>]*>([\\s\\S]*?)</text>")
+                        for (m in rx.findAll(trimmed)) {
+                            val start = m.groupValues[1].toDoubleOrNull() ?: continue
+                            val dur = (m.groupValues[2].toDoubleOrNull() ?: 2.5).coerceAtLeast(0.8)
+                            val raw = m.groupValues[3]
+                                .replace("&amp;", "&")
+                                .replace("&lt;", "<")
+                                .replace("&gt;", ">")
+                                .replace("&quot;", "\"")
+                                .replace("&#39;", "'")
+                                .replace(Regex("<[^>]+>"), " ")
+                                .replace(Regex("\\s+"), " ")
+                                .trim()
+                            if (raw.isNotEmpty()) {
+                                cues.put(JSONObject().put("start", start).put("end", start + dur).put("orig", raw))
+                            }
+                        }
+                    }
+                    if (cues.length() == 0) throw IllegalStateException("Parsed 0 cues")
+                    JSONObject().put("cues", cues).toString()
+                } catch (e: Exception) {
+                    JSONObject().put("error", e.message ?: "caption error").toString()
+                }
+                val escaped = JSONObject.quote(result)
+                mainHandler.post {
+                    webView.evaluateJavascript("window.$cbName && window.$cbName($escaped);", null)
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun translateBatch(itemsJson: String, cbName: String) {
             ioPool.execute {
                 val apiKey = prefs.getString("api_key", "") ?: ""
@@ -343,8 +449,8 @@ class MainActivity : AppCompatActivity() {
                 val lang = prefs.getString("lang", "uk") ?: "uk"
                 val result = try {
                     if (apiKey.isBlank()) throw IllegalStateException("No OpenRouter API key")
-                    val prompt = "Translate YouTube subtitle items naturally into language code \"$lang\". " +
-                        "Return strictly valid JSON with no extra text: {\"items\":[{\"i\":<index>,\"t\":\"translation\"}]}. " +
+                    val prompt = "Translate YouTube subtitle items naturally into language code "$lang". " +
+                        "Return strictly valid JSON with no extra text: {"items":[{"i":<index>,"t":"translation"}]}. " +
                         "Items: $itemsJson"
                     val body = JSONObject()
                         .put("model", model)
@@ -370,13 +476,13 @@ class MainActivity : AppCompatActivity() {
                         .getJSONObject("message")
                         .getString("content")
                         .trim()
-                        .replace(Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
-                        .replace(Regex("\\s*```$"), "")
+                        .replace(Regex("^```(?:json)?\s*", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("\s*```$"), "")
                         .trim()
                     val jsonObj = try {
                         JSONObject(content)
                     } catch (_: Exception) {
-                        val m = Regex("\\{[\\s\\S]*\\}").find(content)?.value ?: throw IllegalStateException("Bad JSON: ${content.take(150)}")
+                        val m = Regex("\{[\s\S]*\}").find(content)?.value ?: throw IllegalStateException("Bad JSON: ${content.take(150)}")
                         JSONObject(m)
                     }
                     jsonObj.toString()
@@ -403,7 +509,7 @@ class MainActivity : AppCompatActivity() {
                         val model = prefs.getString("tts_model", "mistralai/voxtral-mini-tts-3-1") ?: "mistralai/voxtral-mini-tts-3-1"
                         val isVoxtral = model.contains("voxtral", true)
                         var voice = prefs.getString("voice", "voice_3150") ?: "voice_3150"
-                        if (isVoxtral && !Regex("^(voice_\\d+|(en|gb|fr)_[a-z]+_[a-z]+)$", RegexOption.IGNORE_CASE).matches(voice)) {
+                        if (isVoxtral && !Regex("^(voice_\d+|(en|gb|fr)_[a-z]+_[a-z]+)$", RegexOption.IGNORE_CASE).matches(voice)) {
                             voice = "voice_3150"
                         }
                         val body = JSONObject()

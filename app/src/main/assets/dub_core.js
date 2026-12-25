@@ -11,8 +11,9 @@
     lastIdx: -1,
     timer: null,
     loadingVideo: "",
+    failedVideo: "",
+    failedAt: 0,
     duckVol: 0.2,
-    lastTrError: "",
   };
 
   function status(msg) {
@@ -39,54 +40,59 @@
     return document.querySelector("video");
   }
 
-  function extractCaptionTracks() {
+  function mergeCues(cues) {
+    const merged = [];
+    for (const c of cues) {
+      if (!c || !c.orig) continue;
+      const prev = merged[merged.length - 1];
+      if (prev && prev.orig.length < 70 && (c.start - prev.end) < 0.7 && (c.end - prev.start) < 6.5) {
+        prev.orig = (prev.orig + " " + c.orig).trim();
+        prev.end = c.end;
+      } else {
+        merged.push({ start: c.start, end: c.end, orig: c.orig, tr: "" });
+      }
+    }
+    return merged;
+  }
+
+  async function fetchCaptionsNative(videoId) {
+    const raw = await new Promise((resolve) => {
+      window.__ytDubCapCb = resolve;
+      AndroidBridge.fetchCaptions(videoId, "__ytDubCapCb");
+    });
+    const resp = JSON.parse(raw);
+    if (resp.error) throw new Error(resp.error);
+    return Array.isArray(resp.cues) ? resp.cues : [];
+  }
+
+  function extractCaptionTracksFromDom() {
     try {
       const pr = window.ytInitialPlayerResponse;
       const tracks = pr?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
       if (Array.isArray(tracks) && tracks.length) return tracks;
     } catch (e) {}
-    try {
-      const scripts = document.querySelectorAll("script");
-      for (const s of scripts) {
-        const txt = s.textContent || "";
-        const m = txt.match(/"captionTracks"\s*:\s*(\[.*?\])/);
-        if (m) {
-          const parsed = JSON.parse(m[1]);
-          if (Array.isArray(parsed) && parsed.length) return parsed;
-        }
-      }
-    } catch (e) {}
     return [];
   }
 
-  async function fetchCaptionsJson3(track) {
-    const sep = track.baseUrl.includes("?") ? "&" : "?";
-    const url = track.baseUrl + sep + "fmt=json3";
-    const res = await fetch(url, { credentials: "include" });
-    if (!res.ok) throw new Error("Subtitles HTTP " + res.status);
+  async function fetchCaptionsDomFallback() {
+    const tracks = extractCaptionTracksFromDom();
+    if (!tracks.length) return [];
+    const pref = tracks.find((t) => !t.kind) || tracks[0];
+    const sep = pref.baseUrl.includes("?") ? "&" : "?";
+    const res = await fetch(pref.baseUrl + sep + "fmt=json3", { credentials: "include" });
+    if (!res.ok) return [];
     const data = await res.json();
     const events = Array.isArray(data.events) ? data.events : [];
-    const cues = [];
+    const out = [];
     for (const ev of events) {
       if (!ev.segs) continue;
       const text = ev.segs.map((x) => x.utf8 || "").join("").replace(/\s+/g, " ").trim();
       if (!text) continue;
       const start = (ev.tStartMs || 0) / 1000;
       const dur = Math.max(0.8, (ev.dDurationMs || 2500) / 1000);
-      cues.push({ start, end: start + dur, orig: text, tr: "" });
+      out.push({ start, end: start + dur, orig: text });
     }
-    // Merge very short adjacent chunks into readable phrases
-    const merged = [];
-    for (const c of cues) {
-      const prev = merged[merged.length - 1];
-      if (prev && prev.orig.length < 70 && (c.start - prev.end) < 0.7 && (c.end - prev.start) < 6.5) {
-        prev.orig = (prev.orig + " " + c.orig).trim();
-        prev.end = c.end;
-      } else {
-        merged.push({ ...c });
-      }
-    }
-    return merged;
+    return out;
   }
 
   async function loadAndTranslate(videoId) {
@@ -97,38 +103,42 @@
     state.audioCache = {};
     state.inFlightTts = {};
     state.lastIdx = -1;
+    state.failedVideo = "";
     showSub("");
-    status("Шукаю субтитри...");
+    status("1/3 Шукаю субтитри (" + videoId + ")...");
 
-    const tracks = extractCaptionTracks();
-    if (!tracks.length) {
-      status("Субтитри не знайдено на сторінці");
-      state.loadingVideo = "";
-      return;
-    }
-
-    const pref = tracks.find((t) => !t.kind) || tracks[0];
-    let cues;
+    let rawCues = [];
+    let lastErr = "";
     try {
-      cues = await fetchCaptionsJson3(pref);
+      rawCues = await fetchCaptionsNative(videoId);
     } catch (e) {
-      status("Помилка субтитрів: " + e.message);
-      state.loadingVideo = "";
-      return;
+      lastErr = e.message || String(e);
     }
-    if (!cues.length) {
-      status("Субтитри порожні");
-      state.loadingVideo = "";
-      return;
-    }
-    state.cues = cues;
-    status("Знайдено " + cues.length + " фраз. Перекладаю...");
 
-    // Translate in batches of 12 via native bridge
+    if (!rawCues.length) {
+      try {
+        rawCues = await fetchCaptionsDomFallback();
+      } catch (e) {
+        if (!lastErr) lastErr = e.message || String(e);
+      }
+    }
+
+    if (!rawCues.length) {
+      state.loadingVideo = "";
+      state.videoId = "";
+      state.failedVideo = videoId;
+      state.failedAt = Date.now();
+      status("Субтитри не отримано: " + (lastErr || "порожньо"));
+      return;
+    }
+
+    state.cues = mergeCues(rawCues);
+    status("2/3 Знайдено " + state.cues.length + " фраз. Шлю в OpenRouter...");
+
     const batchSize = 12;
-    for (let i = 0; i < cues.length; i += batchSize) {
+    for (let i = 0; i < state.cues.length; i += batchSize) {
       if (state.videoId !== videoId || !state.enabled) break;
-      const slice = cues.slice(i, i + batchSize).map((c, idx) => ({ i: i + idx, t: c.orig }));
+      const slice = state.cues.slice(i, i + batchSize).map((c, idx) => ({ i: i + idx, t: c.orig }));
       try {
         const raw = await new Promise((resolve) => {
           window.__ytDubTrCb = resolve;
@@ -136,8 +146,7 @@
         });
         const resp = JSON.parse(raw);
         if (resp.error) {
-          status("Помилка перекладу: " + resp.error);
-          state.lastTrError = resp.error;
+          status("Помилка OpenRouter: " + resp.error);
           break;
         }
         for (const item of resp.items || []) {
@@ -145,7 +154,7 @@
             state.cues[item.i].tr = item.t;
           }
         }
-        status("Перекладено " + Math.min(i + batchSize, cues.length) + "/" + cues.length);
+        status("3/3 Перекладено " + Math.min(i + batchSize, state.cues.length) + "/" + state.cues.length);
       } catch (e) {
         status("Помилка JSON перекладу: " + e.message);
         break;
@@ -178,9 +187,11 @@
     const vid = getVideoId();
     if (!vid) {
       showSub("");
+      status("Відкрий відео на YouTube");
       return;
     }
     if (vid !== state.videoId && vid !== state.loadingVideo) {
+      if (state.failedVideo === vid && (Date.now() - state.failedAt) < 10000) return;
       loadAndTranslate(vid);
       return;
     }
@@ -194,7 +205,6 @@
       return;
     }
 
-    // Prefetch current and next 2 cues
     requestTts(idx);
     requestTts(idx + 1);
     requestTts(idx + 2);
@@ -215,8 +225,9 @@
     state.enabled = !!on;
     if (typeof duckVol === "number") state.duckVol = duckVol;
     if (state.enabled) {
-      status("Озвучка увімкнена");
-      if (!state.timer) state.timer = setInterval(tick, 350);
+      state.failedVideo = "";
+      status("Озвучка увімкнена...");
+      if (!state.timer) state.timer = setInterval(tick, 400);
       tick();
     } else {
       status("Озвучка вимкнена");
