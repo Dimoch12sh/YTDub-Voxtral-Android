@@ -171,7 +171,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleShareIntent(intent: Intent?): Boolean? {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
-            val match = Regex("(https?://\\s+)").find(shared)?.value ?: shared
+            val match = Regex("(https?://\\S+)").find(shared)?.value ?: shared
             urlInput.setText(match)
             loadVideoFromInput(match)
             return true
