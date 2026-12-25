@@ -34,6 +34,7 @@ import androidx.core.app.NotificationManagerCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -49,6 +50,7 @@ class MainActivity : AppCompatActivity() {
     // TTS is synthesized ahead of playback so the voice starts with its subtitle.
     private val ioPool = Executors.newFixedThreadPool(6)
     private var mediaPlayer: MediaPlayer? = null
+    private var mediaCallbackName: String? = null
     private var dubEnabled = false
     private lateinit var dubJs: String
 
@@ -337,6 +339,30 @@ class MainActivity : AppCompatActivity() {
     private fun stopMedia() {
         try { mediaPlayer?.stop(); mediaPlayer?.release() } catch (_: Exception) {}
         mediaPlayer = null
+        mediaCallbackName = null
+    }
+
+    private fun ttsCacheFile(cacheKey: String): File {
+        val model = prefs.getString("tts_model", "mistralai/voxtral-mini-tts-3-1") ?: ""
+        val voice = prefs.getString("voice", "voice_3150") ?: ""
+        val lang = prefs.getString("lang", "uk") ?: ""
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$cacheKey|$model|$voice|$lang".toByteArray(Charsets.UTF_8))
+            .take(8)
+            .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+        val safeKey = cacheKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        return File(cacheDir, "tts_${safeKey}_$digest.mp3")
+    }
+
+    private fun finishMediaPlayer(player: MediaPlayer, callbackName: String?) {
+        if (mediaPlayer === player) {
+            mediaPlayer = null
+            mediaCallbackName = null
+        }
+        try { player.release() } catch (_: Exception) {}
+        if (!callbackName.isNullOrBlank()) {
+            webView.evaluateJavascript("window.$callbackName && window.$callbackName();", null)
+        }
     }
 
     inner class AndroidBridge {
@@ -345,6 +371,22 @@ class MainActivity : AppCompatActivity() {
             mainHandler.post { subView.text = text; subView.visibility = if (text.isBlank()) View.GONE else View.VISIBLE }
         }
         @JavascriptInterface fun stopAudio() { mainHandler.post { stopMedia() } }
+        @JavascriptInterface
+        fun pauseAudio() {
+            mainHandler.post {
+                try { if (mediaPlayer?.isPlaying == true) mediaPlayer?.pause() } catch (_: Exception) {}
+            }
+        }
+
+        @JavascriptInterface
+        fun resumeAudio() {
+            mainHandler.post {
+                try {
+                    val player = mediaPlayer
+                    if (player != null && !player.isPlaying) player.start()
+                } catch (_: Exception) {}
+            }
+        }
 
         @JavascriptInterface
         fun fetchCaptions(videoId: String, cbName: String) {
@@ -383,7 +425,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun synthesizeTts(cacheKey: String, text: String, cbName: String) {
             ioPool.execute {
-                val outFile = File(cacheDir, "tts_${cacheKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.mp3")
+                val outFile = ttsCacheFile(cacheKey)
                 val statusStr = try {
                     DubEngine.synthesizeToFile(
                         outFile,
@@ -392,26 +434,49 @@ class MainActivity : AppCompatActivity() {
                         prefs.getString("voice", "voice_3150") ?: "voice_3150",
                         text
                     )
-                    "OK"
-                } catch (e: Exception) { e.message ?: "TTS error" }
+                    JSONObject()
+                        .put("ok", true)
+                        .put("durationMs", DubEngine.audioDurationMs(outFile))
+                        .toString()
+                } catch (e: Exception) {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", e.message ?: "TTS error")
+                        .toString()
+                }
                 val escaped = JSONObject.quote(statusStr)
                 mainHandler.post { webView.evaluateJavascript("window.$cbName && window.$cbName($escaped);", null) }
             }
         }
 
         @JavascriptInterface
-        fun playCachedTts(cacheKey: String) {
+        fun playCachedTts(cacheKey: String, rate: Double, cbName: String) {
             mainHandler.post {
-                val file = File(cacheDir, "tts_${cacheKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.mp3")
-                if (!file.exists()) return@post
+                val file = ttsCacheFile(cacheKey)
+                if (!file.exists()) {
+                    webView.evaluateJavascript("window.$cbName && window.$cbName();", null)
+                    return@post
+                }
                 stopMedia()
                 try {
+                    mediaCallbackName = cbName
                     mediaPlayer = MediaPlayer().apply {
                         setDataSource(file.absolutePath)
-                        setOnCompletionListener { it.release(); if (mediaPlayer === it) mediaPlayer = null }
-                        prepare(); start()
+                        setOnCompletionListener { finishMediaPlayer(it, cbName) }
+                        setOnErrorListener { player, _, _ -> finishMediaPlayer(player, cbName); true }
+                        prepare()
+                        try {
+                            playbackParams = playbackParams
+                                .setSpeed(rate.toFloat().coerceIn(0.5f, 2.0f))
+                                .setPitch(1f)
+                        } catch (_: Exception) {}
+                        start()
                     }
-                } catch (e: Exception) { statusView.text = "Помилка відтворення: ${e.message}" }
+                } catch (e: Exception) {
+                    mediaCallbackName = null
+                    statusView.text = "Помилка відтворення: ${e.message}"
+                    webView.evaluateJavascript("window.$cbName && window.$cbName();", null)
+                }
             }
         }
     }
