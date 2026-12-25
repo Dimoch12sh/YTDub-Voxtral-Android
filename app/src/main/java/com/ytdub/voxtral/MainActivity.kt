@@ -10,6 +10,7 @@ import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Html
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -339,32 +340,46 @@ class MainActivity : AppCompatActivity() {
             ioPool.execute {
                 val result = try {
                     // 1. Call YouTube InnerTube player endpoint as ANDROID client (fresh tracks, bypasses SPA stale DOM)
+                    val ytClientVersion = "21.26.364"
+                    val ytUserAgent = "com.google.android.youtube/$ytClientVersion (Linux; U; Android 11) gzip"
                     val playerBody = JSONObject()
                         .put("videoId", videoId)
                         .put(
                             "context", JSONObject().put(
                                 "client", JSONObject()
                                     .put("clientName", "ANDROID")
-                                    .put("clientVersion", "19.44.38")
-                                    .put("androidSdkVersion", 34)
+                                    .put("clientVersion", ytClientVersion)
+                                    .put("androidSdkVersion", 30)
+                                    .put("osName", "Android")
+                                    .put("osVersion", "11")
+                                    .put("userAgent", ytUserAgent)
                                     .put("hl", "en")
                                     .put("gl", "US")
                             )
                         )
-                    val pConn = (URL("https://www.youtube.com/youtubei/v1/player").openConnection() as HttpURLConnection).apply {
+                    val pConn = (URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false").openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         connectTimeout = 15000
                         readTimeout = 20000
                         doOutput = true
                         setRequestProperty("Content-Type", "application/json")
-                        setRequestProperty("User-Agent", "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip")
+                        setRequestProperty("User-Agent", ytUserAgent)
+                        setRequestProperty("X-YouTube-Client-Name", "3")
+                        setRequestProperty("X-YouTube-Client-Version", ytClientVersion)
                     }
                     pConn.outputStream.use { it.write(playerBody.toString().toByteArray(Charsets.UTF_8)) }
                     val pCode = pConn.responseCode
                     val pText = (if (pCode in 200..299) pConn.inputStream else pConn.errorStream).bufferedReader().use { it.readText() }
-                    if (pCode !in 200..299) throw IllegalStateException("Player HTTP $pCode")
+                    if (pCode !in 200..299) throw IllegalStateException("Player HTTP $pCode: ${pText.take(180)}")
 
-                    val tracks = JSONObject(pText)
+                    val player = JSONObject(pText)
+                    val playability = player.optJSONObject("playabilityStatus")
+                    val playStatus = playability?.optString("status").orEmpty()
+                    if (playStatus.isNotEmpty() && playStatus != "OK") {
+                        val reason = playability?.optString("reason").orEmpty()
+                        throw IllegalStateException(("YouTube $playStatus: $reason").trim(':', ' ').take(220))
+                    }
+                    val tracks = player
                         .optJSONObject("captions")
                         ?.optJSONObject("playerCaptionsTracklistRenderer")
                         ?.optJSONArray("captionTracks")
@@ -378,14 +393,17 @@ class MainActivity : AppCompatActivity() {
                         if (tr.optString("kind") != "asr") { chosen = tr; break }
                     }
                     val baseUrl = chosen.getString("baseUrl")
-                    val sep = if (baseUrl.contains("?")) "&" else "?"
-                    val capUrl = baseUrl + sep + "fmt=json3"
+                    // baseUrl already contains fmt=srv3. Replace it instead of appending a duplicate fmt.
+                    val cleanBaseUrl = Regex("[?&]fmt=[^&]*").replace(baseUrl, "")
+                    val sep = if (cleanBaseUrl.contains("?")) "&" else "?"
+                    val capUrl = cleanBaseUrl + sep + "fmt=json3"
 
                     val cConn = (URL(capUrl).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 15000
                         readTimeout = 20000
-                        setRequestProperty("User-Agent", "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip")
+                        setRequestProperty("User-Agent", ytUserAgent)
+                        setRequestProperty("Accept", "application/json")
                     }
                     val cCode = cConn.responseCode
                     if (cCode !in 200..299) throw IllegalStateException("Captions HTTP $cCode")
@@ -409,18 +427,25 @@ class MainActivity : AppCompatActivity() {
                             cues.put(JSONObject().put("start", start).put("end", start + dur).put("orig", text))
                         }
                     } else {
-                        // Fallback: parse XML <text start="..." dur="...">...</text>
-                        val rx = Regex("<text start=\"([0-9.]+)\"(?: dur=\"([0-9.]+)\")?[^>]*>([\\s\\S]*?)</text>")
+                        // Fallback: accept both legacy <text start="..."> and current <p t="..."> XML.
+                        val rx = Regex("<(text|p)\\b([^>]*)>([\\s\\S]*?)</\\1>", RegexOption.IGNORE_CASE)
+                        val attrRx = Regex("([a-zA-Z]+)=\"([^\"]*)\"")
                         for (m in rx.findAll(trimmed)) {
-                            val start = m.groupValues[1].toDoubleOrNull() ?: continue
-                            val dur = (m.groupValues[2].toDoubleOrNull() ?: 2.5).coerceAtLeast(0.8)
-                            val raw = m.groupValues[3]
-                                .replace("&amp;", "&")
-                                .replace("&lt;", "<")
-                                .replace("&gt;", ">")
-                                .replace("&quot;", "\"")
-                                .replace("&#39;", "'")
-                                .replace(Regex("<[^>]+>"), " ")
+                            val tag = m.groupValues[1].lowercase()
+                            val attrs = attrRx.findAll(m.groupValues[2]).associate { it.groupValues[1] to it.groupValues[2] }
+                            val start = if (tag == "p") {
+                                (attrs["t"]?.toDoubleOrNull() ?: continue) / 1000.0
+                            } else {
+                                attrs["start"]?.toDoubleOrNull() ?: continue
+                            }
+                            val dur = (if (tag == "p") {
+                                (attrs["d"]?.toDoubleOrNull() ?: 2500.0) / 1000.0
+                            } else {
+                                attrs["dur"]?.toDoubleOrNull() ?: 2.5
+                            }).coerceAtLeast(0.8)
+                            val raw = Html.fromHtml(m.groupValues[3], Html.FROM_HTML_MODE_LEGACY)
+                                .toString()
+                                .replace('\u00A0', ' ')
                                 .replace(Regex("\\s+"), " ")
                                 .trim()
                             if (raw.isNotEmpty()) {
