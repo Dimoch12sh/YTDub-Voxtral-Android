@@ -7,10 +7,12 @@ import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.Html
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -28,12 +30,10 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -57,7 +57,6 @@ class MainActivity : AppCompatActivity() {
         "gb_oliver_neutral", "gb_jane_neutral", "fr_marie_neutral",
         "voice_3149", "voice_3147", "voice_591", "voice_590"
     )
-
     private val targetLangs = arrayOf("uk", "ru", "en", "pl", "de", "es", "fr", "it")
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -71,39 +70,37 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#0F0F0F"))
         }
 
-        // Top control bar
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(12, 10, 12, 10)
+            setPadding(10, 10, 10, 10)
             setBackgroundColor(Color.parseColor("#181818"))
         }
 
         urlInput = EditText(this).apply {
-            hint = "YouTube URL або ID"
+            hint = "YouTube URL/ID"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
             textSize = 13f
             isSingleLine = true
             setBackgroundColor(Color.parseColor("#2A2A2A"))
-            setPadding(16, 10, 16, 10)
+            setPadding(14, 10, 14, 10)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
         val goBtn = smallBtn("▶", "#333333") { loadVideoFromInput(urlInput.text.toString()) }
         dubBtn = smallBtn("DUB OFF", "#444444") { toggleDub() }
+        val bubbleBtn = smallBtn("🫧", "#2D5A88") { launchBubbleForCurrentVideo() }
         val setBtn = smallBtn("⚙", "#333333") { showSettingsDialog() }
 
         bar.addView(urlInput)
-        bar.addView(goBtn, marginLp(8))
-        bar.addView(dubBtn, marginLp(8))
-        bar.addView(setBtn, marginLp(8))
+        bar.addView(goBtn, marginLp(6))
+        bar.addView(dubBtn, marginLp(6))
+        bar.addView(bubbleBtn, marginLp(6))
+        bar.addView(setBtn, marginLp(6))
 
-        // WebView + subtitle overlay container
         val frame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-            )
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
 
         webView = WebView(this).apply {
@@ -138,17 +135,14 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM
-            ).apply {
-                setMargins(24, 0, 24, 24)
-            }
+            ).apply { setMargins(24, 0, 24, 24) }
         }
 
         frame.addView(webView)
         frame.addView(subView)
 
-        // Status bar
         statusView = TextView(this).apply {
-            text = "Готово. Вкажи OpenRouter API Key у ⚙"
+            text = "Готово. 🫧 — запуск поверх додатку YouTube"
             textSize = 12f
             setTextColor(Color.parseColor("#B0B0B0"))
             setBackgroundColor(Color.parseColor("#181818"))
@@ -170,14 +164,70 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleShareIntent(intent: Intent?): Boolean? {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            val shared = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
-            val match = Regex("(https?://[^\\s]+)").find(shared)?.value ?: shared
-            urlInput.setText(match)
-            loadVideoFromInput(match)
-            return true
+        val rawUrl = when {
+            intent?.action == Intent.ACTION_SEND && intent.type == "text/plain" -> {
+                val shared = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
+                Regex("(https?://[^\\s]+)").find(shared)?.value ?: shared
+            }
+            intent?.action == Intent.ACTION_VIEW && intent.data != null -> intent.data.toString()
+            else -> return null
         }
-        return null
+        urlInput.setText(rawUrl)
+        val apiKey = prefs.getString("api_key", "") ?: ""
+        if (apiKey.isNotBlank() && !dubEnabled) {
+            dubEnabled = true
+            dubBtn.text = "DUB ON"
+            dubBtn.setBackgroundColor(Color.parseColor("#1B8F4A"))
+        }
+        loadVideoFromInput(rawUrl)
+        return true
+    }
+
+    private fun launchBubbleForCurrentVideo() {
+        val apiKey = prefs.getString("api_key", "") ?: ""
+        if (apiKey.isBlank()) {
+            Toast.makeText(this, "Спочатку введи OpenRouter API Key у ⚙", Toast.LENGTH_SHORT).show()
+            showSettingsDialog()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Дай дозвіл «Поверх інших вікон»", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            return
+        }
+        val notifOk = NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
+        if (!notifOk) {
+            Toast.makeText(this, "Увімкни доступ до сповіщень для синхронізації з YouTube", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            return
+        }
+        val vid = DubEngine.extractVideoId(urlInput.text.toString()).ifBlank {
+            DubEngine.extractVideoId(webView.url ?: "")
+        }
+        if (vid.isBlank()) {
+            Toast.makeText(this, "Відкрий або встав YouTube відео", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val svcIntent = Intent(this, OverlayDubService::class.java).putExtra(OverlayDubService.EXTRA_VIDEO_ID, vid)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svcIntent) else startService(svcIntent)
+        // Open official YouTube app for the same video!
+        try {
+            val ytIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$vid")).apply {
+                setPackage("com.google.android.youtube")
+            }
+            startActivity(ytIntent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Bubble запущено! Відкрий відео в YouTube", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && dubEnabled) {
+            try {
+                enterPictureInPictureMode(android.app.PictureInPictureParams.Builder().build())
+            } catch (_: Exception) {}
+        }
     }
 
     private fun loadVideoFromInput(raw: String) {
@@ -215,26 +265,19 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(36, 24, 36, 8)
         }
-
         val keyEt = field("OpenRouter API Key (sk-or-v1-...)", prefs.getString("api_key", "") ?: "", true)
         val modelEt = field("Модель перекладу", prefs.getString("model", "google/gemini-3.5-flash-lite") ?: "")
         val ttsModelEt = field("TTS Модель", prefs.getString("tts_model", "mistralai/voxtral-mini-tts-3-1") ?: "")
-        val duckEt = field("Гучність оригіналу під час озвучки (%)", prefs.getInt("duck_pct", 20).toString()).apply {
+        val duckEt = field("Гучність оригіналу (%)", prefs.getInt("duck_pct", 20).toString()).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
         }
-
-        val voiceLbl = TextView(this).apply { text = "Голос Voxtral"; setPadding(0, 12, 0, 4) }
         val voiceSpin = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, voxtralVoices)
-            val saved = prefs.getString("voice", "voice_3150")
-            setSelection(voxtralVoices.indexOf(saved).coerceAtLeast(0))
+            setSelection(voxtralVoices.indexOf(prefs.getString("voice", "voice_3150")).coerceAtLeast(0))
         }
-
-        val langLbl = TextView(this).apply { text = "Мова перекладу"; setPadding(0, 12, 0, 4) }
         val langSpin = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, targetLangs)
-            val saved = prefs.getString("lang", "uk")
-            setSelection(targetLangs.indexOf(saved).coerceAtLeast(0))
+            setSelection(targetLangs.indexOf(prefs.getString("lang", "uk")).coerceAtLeast(0))
         }
 
         wrap.addView(label("OpenRouter API Key"))
@@ -243,11 +286,11 @@ class MainActivity : AppCompatActivity() {
         wrap.addView(modelEt)
         wrap.addView(label("TTS Модель"))
         wrap.addView(ttsModelEt)
-        wrap.addView(voiceLbl)
+        wrap.addView(label("Голос Voxtral"))
         wrap.addView(voiceSpin)
-        wrap.addView(langLbl)
+        wrap.addView(label("Мова перекладу"))
         wrap.addView(langSpin)
-        wrap.addView(label("Гучність оригіналу (0-100%)"))
+        wrap.addView(label("Гучність оригіналу у WebView (0-100%)"))
         wrap.addView(duckEt)
 
         AlertDialog.Builder(this)
@@ -269,255 +312,70 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun label(txt: String) = TextView(this).apply {
-        text = txt
-        setPadding(0, 12, 0, 2)
-    }
-
+    private fun label(txt: String) = TextView(this).apply { text = txt; setPadding(0, 12, 0, 2) }
     private fun field(hintTxt: String, value: String, password: Boolean = false) = EditText(this).apply {
-        hint = hintTxt
-        setText(value)
-        isSingleLine = true
+        hint = hintTxt; setText(value); isSingleLine = true
         if (password) inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
     }
-
     private fun smallBtn(text: String, hex: String, onClick: () -> Unit) = Button(this).apply {
-        this.text = text
-        textSize = 12f
-        setTextColor(Color.WHITE)
+        this.text = text; textSize = 12f; setTextColor(Color.WHITE)
         setBackgroundColor(Color.parseColor(hex))
-        minimumWidth = 0
-        minWidth = 0
-        setPadding(20, 8, 20, 8)
+        minimumWidth = 0; minWidth = 0; setPadding(16, 8, 16, 8)
         setOnClickListener { onClick() }
     }
-
     private fun marginLp(left: Int) = LinearLayout.LayoutParams(
-        LinearLayout.LayoutParams.WRAP_CONTENT,
-        LinearLayout.LayoutParams.WRAP_CONTENT
+        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
     ).apply { leftMargin = left }
 
     override fun onBackPressed() {
         if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
     }
-
     override fun onDestroy() {
-        stopMedia()
-        ioPool.shutdownNow()
-        super.onDestroy()
+        stopMedia(); ioPool.shutdownNow(); super.onDestroy()
     }
-
     private fun stopMedia() {
-        try {
-            mediaPlayer?.stop()
-            mediaPlayer?.release()
-        } catch (_: Exception) {}
+        try { mediaPlayer?.stop(); mediaPlayer?.release() } catch (_: Exception) {}
         mediaPlayer = null
     }
 
     inner class AndroidBridge {
-
-        @JavascriptInterface
-        fun setStatus(msg: String) {
-            mainHandler.post { statusView.text = msg }
+        @JavascriptInterface fun setStatus(msg: String) { mainHandler.post { statusView.text = msg } }
+        @JavascriptInterface fun setSubtitle(text: String) {
+            mainHandler.post { subView.text = text; subView.visibility = if (text.isBlank()) View.GONE else View.VISIBLE }
         }
-
-        @JavascriptInterface
-        fun setSubtitle(text: String) {
-            mainHandler.post {
-                subView.text = text
-                subView.visibility = if (text.isBlank()) View.GONE else View.VISIBLE
-            }
-        }
-
-        @JavascriptInterface
-        fun stopAudio() {
-            mainHandler.post { stopMedia() }
-        }
+        @JavascriptInterface fun stopAudio() { mainHandler.post { stopMedia() } }
 
         @JavascriptInterface
         fun fetchCaptions(videoId: String, cbName: String) {
             ioPool.execute {
                 val result = try {
-                    // 1. Call YouTube InnerTube player endpoint as ANDROID client (fresh tracks, bypasses SPA stale DOM)
-                    val ytClientVersion = "21.26.364"
-                    val ytUserAgent = "com.google.android.youtube/$ytClientVersion (Linux; U; Android 11) gzip"
-                    val playerBody = JSONObject()
-                        .put("videoId", videoId)
-                        .put(
-                            "context", JSONObject().put(
-                                "client", JSONObject()
-                                    .put("clientName", "ANDROID")
-                                    .put("clientVersion", ytClientVersion)
-                                    .put("androidSdkVersion", 30)
-                                    .put("osName", "Android")
-                                    .put("osVersion", "11")
-                                    .put("userAgent", ytUserAgent)
-                                    .put("hl", "en")
-                                    .put("gl", "US")
-                            )
-                        )
-                    val pConn = (URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false").openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        connectTimeout = 15000
-                        readTimeout = 20000
-                        doOutput = true
-                        setRequestProperty("Content-Type", "application/json")
-                        setRequestProperty("User-Agent", ytUserAgent)
-                        setRequestProperty("X-YouTube-Client-Name", "3")
-                        setRequestProperty("X-YouTube-Client-Version", ytClientVersion)
-                    }
-                    pConn.outputStream.use { it.write(playerBody.toString().toByteArray(Charsets.UTF_8)) }
-                    val pCode = pConn.responseCode
-                    val pText = (if (pCode in 200..299) pConn.inputStream else pConn.errorStream).bufferedReader().use { it.readText() }
-                    if (pCode !in 200..299) throw IllegalStateException("Player HTTP $pCode: ${pText.take(180)}")
-
-                    val player = JSONObject(pText)
-                    val playability = player.optJSONObject("playabilityStatus")
-                    val playStatus = playability?.optString("status").orEmpty()
-                    if (playStatus.isNotEmpty() && playStatus != "OK") {
-                        val reason = playability?.optString("reason").orEmpty()
-                        throw IllegalStateException(("YouTube $playStatus: $reason").trim(':', ' ').take(220))
-                    }
-                    val tracks = player
-                        .optJSONObject("captions")
-                        ?.optJSONObject("playerCaptionsTracklistRenderer")
-                        ?.optJSONArray("captionTracks")
-                        ?: throw IllegalStateException("No captionTracks for $videoId")
-                    if (tracks.length() == 0) throw IllegalStateException("Empty captionTracks")
-
-                    // Prefer non-ASR track, else first track
-                    var chosen = tracks.getJSONObject(0)
-                    for (i in 0 until tracks.length()) {
-                        val tr = tracks.getJSONObject(i)
-                        if (tr.optString("kind") != "asr") { chosen = tr; break }
-                    }
-                    val baseUrl = chosen.getString("baseUrl")
-                    // baseUrl already contains fmt=srv3. Replace it instead of appending a duplicate fmt.
-                    val cleanBaseUrl = Regex("[?&]fmt=[^&]*").replace(baseUrl, "")
-                    val sep = if (cleanBaseUrl.contains("?")) "&" else "?"
-                    val capUrl = cleanBaseUrl + sep + "fmt=json3"
-
-                    val cConn = (URL(capUrl).openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        connectTimeout = 15000
-                        readTimeout = 20000
-                        setRequestProperty("User-Agent", ytUserAgent)
-                        setRequestProperty("Accept", "application/json")
-                    }
-                    val cCode = cConn.responseCode
-                    if (cCode !in 200..299) throw IllegalStateException("Captions HTTP $cCode")
-                    val cText = cConn.inputStream.bufferedReader().use { it.readText() }
-
-                    val cues = JSONArray()
-                    val trimmed = cText.trim()
-                    if (trimmed.startsWith("{")) {
-                        val events = JSONObject(trimmed).optJSONArray("events") ?: JSONArray()
-                        for (i in 0 until events.length()) {
-                            val ev = events.getJSONObject(i)
-                            val segs = ev.optJSONArray("segs") ?: continue
-                            val sb = StringBuilder()
-                            for (j in 0 until segs.length()) {
-                                sb.append(segs.getJSONObject(j).optString("utf8"))
-                            }
-                            val text = sb.toString().replace(Regex("\\s+"), " ").trim()
-                            if (text.isEmpty()) continue
-                            val start = ev.optLong("tStartMs", 0L) / 1000.0
-                            val dur = (ev.optLong("dDurationMs", 2500L) / 1000.0).coerceAtLeast(0.8)
-                            cues.put(JSONObject().put("start", start).put("end", start + dur).put("orig", text))
-                        }
-                    } else {
-                        // Fallback: accept both legacy <text start="..."> and current <p t="..."> XML.
-                        val rx = Regex("<(text|p)\\b([^>]*)>([\\s\\S]*?)</\\1>", RegexOption.IGNORE_CASE)
-                        val attrRx = Regex("([a-zA-Z]+)=\"([^\"]*)\"")
-                        for (m in rx.findAll(trimmed)) {
-                            val tag = m.groupValues[1].lowercase()
-                            val attrs = attrRx.findAll(m.groupValues[2]).associate { it.groupValues[1] to it.groupValues[2] }
-                            val start = if (tag == "p") {
-                                (attrs["t"]?.toDoubleOrNull() ?: continue) / 1000.0
-                            } else {
-                                attrs["start"]?.toDoubleOrNull() ?: continue
-                            }
-                            val dur = (if (tag == "p") {
-                                (attrs["d"]?.toDoubleOrNull() ?: 2500.0) / 1000.0
-                            } else {
-                                attrs["dur"]?.toDoubleOrNull() ?: 2.5
-                            }).coerceAtLeast(0.8)
-                            val raw = Html.fromHtml(m.groupValues[3], Html.FROM_HTML_MODE_LEGACY)
-                                .toString()
-                                .replace('\u00A0', ' ')
-                                .replace(Regex("\\s+"), " ")
-                                .trim()
-                            if (raw.isNotEmpty()) {
-                                cues.put(JSONObject().put("start", start).put("end", start + dur).put("orig", raw))
-                            }
-                        }
-                    }
-                    if (cues.length() == 0) throw IllegalStateException("Parsed 0 cues")
-                    JSONObject().put("cues", cues).toString()
+                    val cues = DubEngine.fetchCaptions(videoId)
+                    val arr = JSONArray()
+                    for (c in cues) arr.put(JSONObject().put("start", c.start).put("end", c.end).put("orig", c.orig))
+                    JSONObject().put("cues", arr).toString()
                 } catch (e: Exception) {
                     JSONObject().put("error", e.message ?: "caption error").toString()
                 }
                 val escaped = JSONObject.quote(result)
-                mainHandler.post {
-                    webView.evaluateJavascript("window.$cbName && window.$cbName($escaped);", null)
-                }
+                mainHandler.post { webView.evaluateJavascript("window.$cbName && window.$cbName($escaped);", null) }
             }
         }
 
         @JavascriptInterface
         fun translateBatch(itemsJson: String, cbName: String) {
             ioPool.execute {
-                val apiKey = prefs.getString("api_key", "") ?: ""
-                val rawModel = prefs.getString("model", "google/gemini-3.5-flash-lite") ?: "google/gemini-3.5-flash-lite"
-                val model = if (rawModel.contains("gemini-3.8-live", true)) "google/gemini-3.5-flash-lite" else rawModel
-                val lang = prefs.getString("lang", "uk") ?: "uk"
                 val result = try {
-                    if (apiKey.isBlank()) throw IllegalStateException("No OpenRouter API key")
-                    val prompt = "Translate YouTube subtitle items naturally into language code \"$lang\". " +
-                        "Return strictly valid JSON with no extra text: {\"items\":[{\"i\":<index>,\"t\":\"translation\"}]}. " +
-                        "Items: $itemsJson"
-                    val body = JSONObject()
-                        .put("model", model)
-                        .put("temperature", 0.3)
-                        .put("response_format", JSONObject().put("type", "json_object"))
-                        .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
-                    val conn = (URL("https://openrouter.ai/api/v1/chat/completions").openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        connectTimeout = 15000
-                        readTimeout = 30000
-                        doOutput = true
-                        setRequestProperty("Content-Type", "application/json")
-                        setRequestProperty("Authorization", "Bearer $apiKey")
-                    }
-                    conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                    val code = conn.responseCode
-                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                    val respText = stream.bufferedReader().use { it.readText() }
-                    if (code !in 200..299) throw IllegalStateException("HTTP $code: ${respText.take(200)}")
-                    val content = JSONObject(respText)
-                        .getJSONArray("choices")
-                        .getJSONObject(0)
-                        .getJSONObject("message")
-                        .getString("content")
-                        .trim()
-                        .replace(Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
-                        .replace(Regex("\\s*```$"), "")
-                        .trim()
-                    val jsonObj = try {
-                        JSONObject(content)
-                    } catch (_: Exception) {
-                        val m = Regex("\\{[\\s\\S]*\\}").find(content)?.value ?: throw IllegalStateException("Bad JSON: ${content.take(150)}")
-                        JSONObject(m)
-                    }
-                    jsonObj.toString()
+                    DubEngine.translateItems(
+                        prefs.getString("api_key", "") ?: "",
+                        prefs.getString("model", "google/gemini-3.5-flash-lite") ?: "google/gemini-3.5-flash-lite",
+                        prefs.getString("lang", "uk") ?: "uk",
+                        itemsJson
+                    ).toString()
                 } catch (e: Exception) {
                     JSONObject().put("error", e.message ?: "error").toString()
                 }
                 val escaped = JSONObject.quote(result)
-                mainHandler.post {
-                    webView.evaluateJavascript("window.$cbName && window.$cbName($escaped);", null)
-                }
+                mainHandler.post { webView.evaluateJavascript("window.$cbName && window.$cbName($escaped);", null) }
             }
         }
 
@@ -525,51 +383,18 @@ class MainActivity : AppCompatActivity() {
         fun synthesizeTts(cacheKey: String, text: String, cbName: String) {
             ioPool.execute {
                 val outFile = File(cacheDir, "tts_${cacheKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.mp3")
-                val statusStr = if (outFile.exists() && outFile.length() > 100) {
+                val statusStr = try {
+                    DubEngine.synthesizeToFile(
+                        outFile,
+                        prefs.getString("api_key", "") ?: "",
+                        prefs.getString("tts_model", "mistralai/voxtral-mini-tts-3-1") ?: "mistralai/voxtral-mini-tts-3-1",
+                        prefs.getString("voice", "voice_3150") ?: "voice_3150",
+                        text
+                    )
                     "OK"
-                } else {
-                    try {
-                        val apiKey = prefs.getString("api_key", "") ?: ""
-                        if (apiKey.isBlank()) throw IllegalStateException("No API key")
-                        val model = prefs.getString("tts_model", "mistralai/voxtral-mini-tts-3-1") ?: "mistralai/voxtral-mini-tts-3-1"
-                        val isVoxtral = model.contains("voxtral", true)
-                        var voice = prefs.getString("voice", "voice_3150") ?: "voice_3150"
-                        if (isVoxtral && !Regex("^(voice_\\d+|(en|gb|fr)_[a-z]+_[a-z]+)$", RegexOption.IGNORE_CASE).matches(voice)) {
-                            voice = "voice_3150"
-                        }
-                        val body = JSONObject()
-                            .put("model", model)
-                            .put("input", text)
-                            .put("voice", voice)
-                            .put("response_format", if (isVoxtral) "mp3" else "wav")
-                        if (!isVoxtral) body.put("speed", 1)
-
-                        val conn = (URL("https://openrouter.ai/api/v1/audio/speech").openConnection() as HttpURLConnection).apply {
-                            requestMethod = "POST"
-                            connectTimeout = 15000
-                            readTimeout = 30000
-                            doOutput = true
-                            setRequestProperty("Content-Type", "application/json")
-                            setRequestProperty("Authorization", "Bearer $apiKey")
-                        }
-                        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                        val code = conn.responseCode
-                        if (code !in 200..299) {
-                            val err = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-                            throw IllegalStateException("HTTP $code: ${err.take(200)}")
-                        }
-                        FileOutputStream(outFile).use { fos ->
-                            conn.inputStream.copyTo(fos)
-                        }
-                        "OK"
-                    } catch (e: Exception) {
-                        e.message ?: "TTS error"
-                    }
-                }
+                } catch (e: Exception) { e.message ?: "TTS error" }
                 val escaped = JSONObject.quote(statusStr)
-                mainHandler.post {
-                    webView.evaluateJavascript("window.$cbName && window.$cbName($escaped);", null)
-                }
+                mainHandler.post { webView.evaluateJavascript("window.$cbName && window.$cbName($escaped);", null) }
             }
         }
 
@@ -583,12 +408,9 @@ class MainActivity : AppCompatActivity() {
                     mediaPlayer = MediaPlayer().apply {
                         setDataSource(file.absolutePath)
                         setOnCompletionListener { it.release(); if (mediaPlayer === it) mediaPlayer = null }
-                        prepare()
-                        start()
+                        prepare(); start()
                     }
-                } catch (e: Exception) {
-                    statusView.text = "Помилка відтворення: ${e.message}"
-                }
+                } catch (e: Exception) { statusView.text = "Помилка відтворення: ${e.message}" }
             }
         }
     }
