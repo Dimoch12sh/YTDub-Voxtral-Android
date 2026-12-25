@@ -48,7 +48,7 @@ class OverlayDubService : Service() {
     private var bubbleParams: WindowManager.LayoutParams? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioPool = Executors.newFixedThreadPool(4)
+    private val ioPool = Executors.newFixedThreadPool(6)
 
     private var mediaPlayer: MediaPlayer? = null
     private var focusRequest: AudioFocusRequest? = null
@@ -58,6 +58,7 @@ class OverlayDubService : Service() {
     private val audioReady = mutableSetOf<Int>()
     private val ttsInFlight = mutableSetOf<Int>()
     private var lastCueIdx = -1
+    private var stoppedForCueIdx = -1
 
     private val syncRunnable = object : Runnable {
         override fun run() {
@@ -168,7 +169,10 @@ class OverlayDubService : Service() {
                     if (!moved) {
                         dubActive = !dubActive
                         updateBubbleStyle()
-                        if (!dubActive) {
+                        if (dubActive) {
+                            lastCueIdx = -1
+                            stoppedForCueIdx = -1
+                        } else {
                             stopAudioAndReleaseFocus()
                             setSubText("")
                         }
@@ -234,6 +238,7 @@ class OverlayDubService : Service() {
         audioReady.clear()
         ttsInFlight.clear()
         lastCueIdx = -1
+        stoppedForCueIdx = -1
         setSubText("Завантажую субтитри ($videoId)...")
 
         ioPool.execute {
@@ -307,20 +312,37 @@ class OverlayDubService : Service() {
         if (list.isEmpty()) return
         val pos = MediaTracker.getCurrentPositionSec()
         val idx = list.indexOfFirst { pos >= it.start - 0.15 && pos <= it.end + 0.15 }
-        if (idx == -1) return
+        if (idx == -1) {
+            if (lastCueIdx != -1 || stoppedForCueIdx != -1) {
+                stopAudioAndReleaseFocus()
+                lastCueIdx = -1
+                stoppedForCueIdx = -1
+            }
+            return
+        }
 
-        requestTts(idx)
-        requestTts(idx + 1)
-        requestTts(idx + 2)
+        // Six native workers fill this rolling window ahead of the video.
+        for (offset in 0 until 10) requestTts(idx + offset)
 
         val cue = list[idx]
         setSubText(cue.tr.ifBlank { cue.orig })
 
-        if (idx != lastCueIdx && MediaTracker.isPlaying()) {
+        if (!MediaTracker.isPlaying()) {
+            if (lastCueIdx != -1 || stoppedForCueIdx != -1) {
+                stopAudioAndReleaseFocus()
+                lastCueIdx = -1
+                stoppedForCueIdx = -1
+            }
+        } else if (idx != lastCueIdx) {
             val ready = synchronized(audioReady) { idx in audioReady }
             if (ready) {
                 lastCueIdx = idx
+                stoppedForCueIdx = -1
                 playWithDuck(File(cacheDir, "ov_${currentVideoId}_${idx}.mp3"))
+            } else if (stoppedForCueIdx != idx) {
+                // Cut the previous sentence as soon as the next subtitle is active.
+                stoppedForCueIdx = idx
+                stopAudioAndReleaseFocus()
             }
         }
     }
