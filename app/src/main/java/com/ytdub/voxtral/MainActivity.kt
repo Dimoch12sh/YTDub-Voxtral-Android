@@ -46,7 +46,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var subView: TextView
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioPool = Executors.newFixedThreadPool(4)
+    // TTS is synthesized ahead of playback so the voice starts with its subtitle.
+    private val ioPool = Executors.newFixedThreadPool(6)
     private var mediaPlayer: MediaPlayer? = null
     private var dubEnabled = false
     private lateinit var dubJs: String
