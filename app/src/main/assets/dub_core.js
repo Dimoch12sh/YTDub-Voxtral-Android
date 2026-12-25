@@ -9,6 +9,8 @@
     audioCache: {},  // index -> true (cached natively)
     inFlightTts: {}, // index -> true
     lastIdx: -1,
+    silencedIdx: -1,
+    wasPlaying: false,
     timer: null,
     loadingVideo: "",
     failedVideo: "",
@@ -103,6 +105,8 @@
     state.audioCache = {};
     state.inFlightTts = {};
     state.lastIdx = -1;
+    state.silencedIdx = -1;
+    state.wasPlaying = false;
     state.failedVideo = "";
     showSub("");
     status("1/3 Шукаю субтитри (" + videoId + ")...");
@@ -201,22 +205,49 @@
     const t = v.currentTime || 0;
     const idx = state.cues.findIndex((c) => t >= c.start - 0.15 && t <= c.end + 0.15);
     if (idx === -1) {
+      if (state.wasPlaying || state.lastIdx !== -1) {
+        try { AndroidBridge.stopAudio(); } catch (e) {}
+        state.lastIdx = -1;
+        state.silencedIdx = -1;
+        state.wasPlaying = false;
+      }
       v.volume = 1.0;
       return;
     }
 
-    requestTts(idx);
-    requestTts(idx + 1);
-    requestTts(idx + 2);
+    if (v.paused) {
+      if (state.wasPlaying) {
+        try { AndroidBridge.stopAudio(); } catch (e) {}
+        state.lastIdx = -1;
+        state.silencedIdx = -1;
+        state.wasPlaying = false;
+        v.volume = 1.0;
+      }
+      return;
+    }
+    state.wasPlaying = true;
+
+    // Keep a deep rolling queue: generation latency then no longer starts at
+    // the same moment as the subtitle. Six native workers drain this window.
+    const TTS_LOOKAHEAD = 10;
+    for (let k = 0; k < TTS_LOOKAHEAD && idx + k < state.cues.length; k++) {
+      requestTts(idx + k);
+    }
 
     const cue = state.cues[idx];
     showSub(cue.tr || cue.orig);
 
-    if (idx !== state.lastIdx && !v.paused) {
+    if (idx !== state.lastIdx) {
       if (state.audioCache[idx]) {
         state.lastIdx = idx;
+        state.silencedIdx = -1;
         v.volume = state.duckVol;
         AndroidBridge.playCachedTts(state.videoId + "_" + idx);
+      } else if (state.silencedIdx !== idx) {
+        // Never let the previous sentence continue under the next subtitle.
+        state.silencedIdx = idx;
+        try { AndroidBridge.stopAudio(); } catch (e) {}
+        v.volume = 1.0;
       }
     }
   }
@@ -226,12 +257,18 @@
     if (typeof duckVol === "number") state.duckVol = duckVol;
     if (state.enabled) {
       state.failedVideo = "";
+      state.lastIdx = -1;
+      state.silencedIdx = -1;
+      state.wasPlaying = false;
       status("Озвучка увімкнена...");
-      if (!state.timer) state.timer = setInterval(tick, 400);
+      if (!state.timer) state.timer = setInterval(tick, 250);
       tick();
     } else {
       status("Озвучка вимкнена");
       showSub("");
+      state.lastIdx = -1;
+      state.silencedIdx = -1;
+      state.wasPlaying = false;
       try { AndroidBridge.stopAudio(); } catch (e) {}
       const v = getVideoEl();
       if (v) v.volume = 1.0;
