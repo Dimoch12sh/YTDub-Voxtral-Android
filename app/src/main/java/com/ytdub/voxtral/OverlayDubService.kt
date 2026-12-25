@@ -29,6 +29,7 @@ import androidx.core.app.NotificationCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class OverlayDubService : Service() {
@@ -56,6 +57,7 @@ class OverlayDubService : Service() {
     private var currentVideoId = ""
     @Volatile private var cues: List<DubCue> = emptyList()
     private val audioReady = mutableSetOf<Int>()
+    private val audioDurations = mutableMapOf<Int, Double>()
     private val ttsInFlight = mutableSetOf<Int>()
     private var lastCueIdx = -1
     private var stoppedForCueIdx = -1
@@ -236,6 +238,7 @@ class OverlayDubService : Service() {
         currentVideoId = videoId
         cues = emptyList()
         audioReady.clear()
+        audioDurations.clear()
         ttsInFlight.clear()
         lastCueIdx = -1
         stoppedForCueIdx = -1
@@ -286,7 +289,7 @@ class OverlayDubService : Service() {
             ttsInFlight.add(idx)
         }
         val vid = currentVideoId
-        val outFile = File(cacheDir, "ov_${vid}_${idx}.mp3")
+        val outFile = overlayCacheFile(vid, idx)
         ioPool.execute {
             try {
                 DubEngine.synthesizeToFile(
@@ -296,8 +299,12 @@ class OverlayDubService : Service() {
                     prefs.getString("voice", "voice_3150") ?: "voice_3150",
                     cue.tr
                 )
+                val durationSec = DubEngine.audioDurationMs(outFile) / 1000.0
                 synchronized(audioReady) {
-                    if (currentVideoId == vid) audioReady.add(idx)
+                    if (currentVideoId == vid) {
+                        audioDurations[idx] = durationSec.coerceAtLeast(0.3)
+                        audioReady.add(idx)
+                    }
                     ttsInFlight.remove(idx)
                 }
             } catch (e: Exception) {
@@ -321,8 +328,17 @@ class OverlayDubService : Service() {
             return
         }
 
-        // Six native workers fill this rolling window ahead of the video.
-        for (offset in 0 until 10) requestTts(idx + offset)
+        // Time-based rolling window (at least two, at most six translated cues).
+        val windowEnd = pos + 25.0 * kotlin.math.max(1.0, MediaTracker.speed.toDouble())
+        var scheduled = 0
+        for (i in idx until list.size) {
+            if (scheduled >= 6) break
+            val next = list[i]
+            if (scheduled >= 2 && next.start > windowEnd) break
+            if (next.tr.isBlank()) continue
+            scheduled++
+            requestTts(i)
+        }
 
         val cue = list[idx]
         setSubText(cue.tr.ifBlank { cue.orig })
@@ -338,7 +354,7 @@ class OverlayDubService : Service() {
             if (ready) {
                 lastCueIdx = idx
                 stoppedForCueIdx = -1
-                playWithDuck(File(cacheDir, "ov_${currentVideoId}_${idx}.mp3"))
+                playWithDuck(overlayCacheFile(currentVideoId, idx), overlayPlaybackRate(idx))
             } else if (stoppedForCueIdx != idx) {
                 // Cut the previous sentence as soon as the next subtitle is active.
                 stoppedForCueIdx = idx
@@ -377,7 +393,38 @@ class OverlayDubService : Service() {
         } catch (_: Exception) {}
     }
 
-    private fun playWithDuck(file: File) {
+    private fun overlayCacheFile(videoId: String, idx: Int): File {
+        val model = prefs.getString("tts_model", "mistralai/voxtral-mini-tts-3-1") ?: ""
+        val voice = prefs.getString("voice", "voice_3150") ?: ""
+        val lang = prefs.getString("lang", "uk") ?: ""
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$videoId|$idx|$model|$voice|$lang".toByteArray(Charsets.UTF_8))
+            .take(8)
+            .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+        return File(cacheDir, "ov_${videoId}_${idx}_$digest.mp3")
+    }
+
+    private fun overlayPlaybackRate(idx: Int): Double {
+        val list = cues
+        val cue = list.getOrNull(idx) ?: return 1.0
+        val duration = synchronized(audioReady) { audioDurations[idx] ?: 1.0 }
+        val slot = (cue.end - cue.start).coerceAtLeast(0.8)
+        var available = slot
+        var needed = duration / available
+        if (needed > 1.35) {
+            var borrow = 0.0
+            for (i in idx + 1 until kotlin.math.min(list.size, idx + 4)) {
+                val otherSlot = (list[i].end - list[i].start).coerceAtLeast(0.8)
+                val otherDur = synchronized(audioReady) { audioDurations[i] } ?: otherSlot
+                borrow += (otherSlot - otherDur).coerceAtLeast(0.0)
+            }
+            available += borrow.coerceAtMost(2.0)
+            needed = duration / available
+        }
+        return needed.coerceIn(1.0, 1.8)
+    }
+
+    private fun playWithDuck(file: File, rate: Double = 1.0) {
         if (!file.exists()) return
         stopAudioAndReleaseFocus()
         try {
@@ -390,6 +437,11 @@ class OverlayDubService : Service() {
                     releaseDuckFocus()
                 }
                 prepare()
+                try {
+                    playbackParams = playbackParams
+                        .setSpeed(rate.toFloat().coerceIn(0.9f, 1.8f))
+                        .setPitch(1f)
+                } catch (_: Exception) {}
                 start()
             }
         } catch (e: Exception) {
