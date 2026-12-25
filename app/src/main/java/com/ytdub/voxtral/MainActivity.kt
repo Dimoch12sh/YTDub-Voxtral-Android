@@ -171,7 +171,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleShareIntent(intent: Intent?): Boolean? {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
-            val match = Regex("(https?://\\S+)").find(shared)?.value ?: shared
+            val match = Regex("(https?://[^\\s]+)").find(shared)?.value ?: shared
             urlInput.setText(match)
             loadVideoFromInput(match)
             return true
@@ -476,13 +476,13 @@ class MainActivity : AppCompatActivity() {
                         .getJSONObject("message")
                         .getString("content")
                         .trim()
-                        .replace(Regex("^```(?:json)?\s*", RegexOption.IGNORE_CASE), "")
-                        .replace(Regex("\s*```$"), "")
+                        .replace(Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("\\s*```$"), "")
                         .trim()
                     val jsonObj = try {
                         JSONObject(content)
                     } catch (_: Exception) {
-                        val m = Regex("\{[\s\S]*\}").find(content)?.value ?: throw IllegalStateException("Bad JSON: ${content.take(150)}")
+                        val m = Regex("\\{[\\s\\S]*\\}").find(content)?.value ?: throw IllegalStateException("Bad JSON: ${content.take(150)}")
                         JSONObject(m)
                     }
                     jsonObj.toString()
