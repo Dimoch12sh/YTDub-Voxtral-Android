@@ -1,5 +1,6 @@
 package com.ytdub.voxtral
 
+import android.media.MediaMetadataRetriever
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -248,6 +249,19 @@ object DubEngine {
         }
         FileOutputStream(outFile).use { fos ->
             conn.inputStream.copyTo(fos)
+        }
+    }
+
+    fun audioDurationMs(file: File): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.coerceAtLeast(0L)
+                ?: 0L
+        } finally {
+            try { retriever.release() } catch (_: Exception) {}
         }
     }
 }
